@@ -1,4 +1,5 @@
 # main.py 主逻辑：包括字段拼接、模拟请求
+# 改进版：加入主动定时cookie续期 + 响应头set-cookie捕获
 import re
 import json
 import time
@@ -25,6 +26,13 @@ FIX_SYNCKEY_URL = "https://weread.qq.com/web/book/chapterInfos"
 # 连续失败次数上限，超过则退出（防止cookie过期后无限重试卡死）
 MAX_CONSECUTIVE_FAILURES = 10
 
+# ========== 新增：Cookie续期相关配置 ==========
+# 每隔多少秒主动刷新一次cookie（建议40-50分钟，远小于90分钟有效期）
+COOKIE_REFRESH_INTERVAL = 2400  # 40分钟
+# 记录上次cookie刷新时间
+last_cookie_refresh_time = int(time.time())
+# =============================================
+
 
 def encode_data(data):
     """数据编码"""
@@ -45,6 +53,7 @@ def cal_hash(input_string):
 
     return hex(_7032f5 + _cc1055)[2:].lower()
 
+
 def get_wr_skey():
     """刷新cookie密钥"""
     response = requests.post(RENEW_URL, headers=headers, cookies=cookies,
@@ -54,20 +63,61 @@ def get_wr_skey():
             return cookie.split('=')[-1][:8]
     return None
 
+
+def extract_cookies_from_response(response):
+    """从响应头的Set-Cookie中提取并更新cookies（补充续期手段）"""
+    set_cookie_header = response.headers.get('Set-Cookie', '')
+    if not set_cookie_header:
+        return False
+
+    updated = False
+    # 处理可能存在多个Set-Cookie的情况
+    # requests库会将多个Set-Cookie合并，用逗号分隔
+    for part in set_cookie_header.split(','):
+        for segment in part.split(';'):
+            segment = segment.strip()
+            if '=' in segment:
+                key, value = segment.split('=', 1)
+                key = key.strip()
+                value = value.strip()
+                # 只更新我们关心的cookie字段
+                if key in ('wr_skey', 'wr_vid', 'wr_rt'):
+                    if cookies.get(key) != value:
+                        cookies[key] = value
+                        logging.info(f"  🔄 从响应头更新cookie: {key}={value[:8]}...")
+                        updated = True
+    return updated
+
+
 def fix_no_synckey():
     requests.post(FIX_SYNCKEY_URL, headers=headers, cookies=cookies,
                              data=json.dumps({"bookIds":["3300060341"]}, separators=(',', ':')))
 
+
 def refresh_cookie():
+    """刷新cookie密钥"""
+    global last_cookie_refresh_time
     logging.info(f"🍪 尝试刷新cookie")
     new_skey = get_wr_skey()
     if new_skey:
         cookies['wr_skey'] = new_skey
+        last_cookie_refresh_time = int(time.time())
         logging.info(f"✅ 密钥刷新成功，新密钥：{new_skey}")
         return True
     else:
         logging.warning("⚠️  无法获取新密钥，使用原有 Cookie")
         return False
+
+
+def proactive_refresh_if_needed():
+    """主动检查是否需要刷新cookie（在cookie过期前刷新）"""
+    global last_cookie_refresh_time
+    elapsed = int(time.time()) - last_cookie_refresh_time
+    if elapsed >= COOKIE_REFRESH_INTERVAL:
+        logging.info(f"⏰ 距上次刷新已过{elapsed}秒，主动刷新cookie...")
+        return refresh_cookie()
+    return True  # 不需要刷新，返回True表示状态正常
+
 
 # 尝试刷新cookie，如果失败则使用原有cookie
 if not refresh_cookie():
@@ -89,6 +139,10 @@ while index <= READ_NUM:
         logging.error(f"💀 连续失败{consecutive_failures}次，Cookie可能已过期，终止运行。请更新WXREAD_CURL_BASH。")
         break
 
+    # ========== 新增：每次循环前主动检查cookie是否需要刷新 ==========
+    proactive_refresh_if_needed()
+    # ==============================================================
+
     # 复制数据避免修改原数据
     current_data = data.copy()
     current_data.pop('s', None)
@@ -108,6 +162,11 @@ while index <= READ_NUM:
     try:
         response = requests.post(READ_URL, headers=headers, cookies=cookies,
                                  data=json.dumps(current_data, separators=(',', ':')), timeout=10)
+
+        # ========== 新增：每次请求后从响应头捕获set-cookie ==========
+        extract_cookies_from_response(response)
+        # ===========================================================
+
         resData = response.json()
 
         if 'succ' in resData:
